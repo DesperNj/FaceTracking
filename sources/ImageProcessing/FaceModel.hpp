@@ -13,9 +13,9 @@ namespace face
     {
         struct RigidAlignment
         {
-            cv::Matx33f rotation = cv::Matx33d::eye();
-            cv::Vec3f translation {0.0, 0.0, 0.0};
-            cv::Vec3f rvec {0.0, 0.0, 0.0};
+            cv::Matx33f rotation = cv::Matx33f::eye();
+            cv::Vec3f translation {0.0f, 0.0f, 0.0f};
+            cv::Vec3f rvec {0.0f, 0.0f, 0.0f};
             double rmsError = 0.0;
         };
 
@@ -26,15 +26,19 @@ namespace face
 
         cv::Point3f CalculatePivot(const PointsSubset& points) const;
 
-        void UpdateModel(const face_processor::VertexArray& detector_result, const cv::Rect2f& face_roi, float dt);
+        void UpdateModel(const face_processor::VertexArray& detector_result, const FaceRoi& face_roi, float dt);
 
         const face_processor::VertexArray& GetFacePoints() const;
 
     private:
-        void UpdateSpatialData(const PointsSubset& work_set, const cv::Rect2f& face_roi);
+        void UpdateSpatialData(const PointsSubset& work_set);
+
+        static cv::Point2f TransformPoint(const cv::Point2f& point, const cv::Matx23f& transform);
+
+        static cv::Point3f ToLocalPoint(const cv::Point3f& point, const FaceRoi& face_roi);
 
     private:
-        video::Calibrator* camera_data;
+        video::Calibrator* camera_data = nullptr;
 
         filter::OneEuroFilter<cv::Point3f> face_pivot {0.5f, 2.f};
 

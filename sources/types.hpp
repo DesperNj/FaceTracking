@@ -95,6 +95,16 @@ enum class FaceBlendshape_t
 #undef DEFINE_ENUM
 };
 
+struct FaceRoi
+{
+    cv::Point2f center;
+    cv::Size2f size;
+    float rotation;
+
+    cv::Matx23f frameToLocal;
+    cv::Matx23f localToFrame;
+};
+
 constexpr inline size_t SPACE_DIMENSIONS = 3;
 
 namespace face_detector

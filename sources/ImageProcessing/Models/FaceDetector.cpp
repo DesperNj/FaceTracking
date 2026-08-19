@@ -5,7 +5,8 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
-#include <chrono>
+#include <array>
+#include <cassert>
 #include <cmath>
 #include <ranges>
 
@@ -14,21 +15,35 @@ using namespace image;
 namespace
 {
     constexpr float error_threshold = 0.6f;
-    float raw_error_threshold = std::log(error_threshold / (1.f - error_threshold));
+    const float raw_error_threshold = std::log(error_threshold / (1.0f - error_threshold));
 
     constexpr int INPUT_WIDTH = 128;
     constexpr int INPUT_HEIGHT = 128;
+    constexpr float ROI_SCALE = 2.0f;
+
+    cv::Matx23f ToMatx23f(const cv::Mat& matrix)
+    {
+        cv::Mat matrix32f;
+        matrix.convertTo(matrix32f, CV_32F);
+
+        return {
+            matrix32f.at<float>(0, 0),
+            matrix32f.at<float>(0, 1),
+            matrix32f.at<float>(0, 2),
+            matrix32f.at<float>(1, 0),
+            matrix32f.at<float>(1, 1),
+            matrix32f.at<float>(1, 2)
+        };
+    }
 }
 
-FaceDetector::FaceDetector()
-{
-}
-
+FaceDetector::FaceDetector() = default;
 FaceDetector::~FaceDetector() = default;
 
 bool FaceDetector::InitModel(litert::Environment* env, const cv::Size2f& origin_frame_size)
 {
     auto mod = litert::CompiledModel::Create(*env, resources::kBlazeFaceShortRange, litert::HwAccelerators::kCpu);
+
     if (!mod)
     {
         return false;
@@ -51,28 +66,32 @@ bool FaceDetector::InitModel(litert::Environment* env, const cv::Size2f& origin_
 
     transform.original_frame_size = origin_frame_size;
     transform.model_input_size = {INPUT_WIDTH, INPUT_HEIGHT};
-    auto scale_x = transform.model_input_size.width / transform.original_frame_size.width;
-    auto scale_y = transform.model_input_size.height / transform.original_frame_size.height;
+
+    const float scale_x = transform.model_input_size.width / transform.original_frame_size.width;
+    const float scale_y = transform.model_input_size.height / transform.original_frame_size.height;
     transform.scale = std::min(scale_x, scale_y);
 
-    auto resized_width = transform.original_frame_size.width * transform.scale;
-    auto resized_height = transform.original_frame_size.height * transform.scale;
-    transform.pad_x = (transform.model_input_size.width - resized_width) / 2;
-    transform.pad_y = (transform.model_input_size.height - resized_height) / 2;
+    const float resized_width = transform.original_frame_size.width * transform.scale;
+    const float resized_height = transform.original_frame_size.height * transform.scale;
+
+    transform.pad_x = (transform.model_input_size.width - resized_width) * 0.5f;
+    transform.pad_y = (transform.model_input_size.height - resized_height) * 0.5f;
 
     input = std::move(*input_buffers);
     output = std::move(*output_buffers);
+
     return true;
 }
 
-cv::Rect2f FaceDetector::FindFace(cv::Mat& frame)
+FaceRoi FaceDetector::FindFace(cv::Mat& frame)
 {
     face_valid = false;
 
-    if (!model || input.empty() || output.size() < 2)
+    if (!model || input.empty() || output.size() < 2 || frame.empty())
     {
         return {};
     }
+
     cv::Mat resized = ResizeMat(frame);
     resized.convertTo(resized, CV_32FC3, 1.0 / 127.5, -1.0);
 
@@ -81,7 +100,7 @@ cv::Rect2f FaceDetector::FindFace(cv::Mat& frame)
         resized = resized.clone();
     }
 
-    constexpr int kInputSize = 1 * INPUT_WIDTH * INPUT_HEIGHT * 3;
+    constexpr int kInputSize = INPUT_WIDTH * INPUT_HEIGHT * 3;
     const float* input_data = resized.ptr<float>();
 
     input[0].Write<float>(absl::MakeConstSpan(input_data, kInputSize));
@@ -108,26 +127,35 @@ cv::Rect2f FaceDetector::FindFace(cv::Mat& frame)
 
     std::ranges::sort(
         possible_faces,
-        [&](uint right, uint left)
+        [&](uint left, uint right)
         {
-            return raw_model_result.scores[right] > raw_model_result.scores[left];
+            return raw_model_result.scores[left] > raw_model_result.scores[right];
         }
     );
 
-    if (possible_faces.empty())
-    {
-        return {};
-    }
+    cv::Rect2f accepted_box;
+    bool has_accepted_box = false;
 
-    cv::Rect2f ret;
-    bool has_face = false;
     for (const uint anchor_id : possible_faces)
     {
-        has_face |= DecodeFaceBox(anchor_id, ret);
+        FaceRoi candidate;
+        cv::Rect2f candidate_box;
+
+        if (!DecodeFaceRoi(anchor_id, candidate, candidate_box))
+        {
+            continue;
+        }
+
+        if (has_accepted_box && IoU(candidate_box, accepted_box) >= 0.9f)
+        {
+            continue;
+        }
+
+        face_valid = true;
+        return candidate;
     }
 
-    face_valid = true;
-    return ret;
+    return {};
 }
 
 float FaceDetector::IoU(const cv::Rect2f& a, const cv::Rect2f& b)
@@ -149,28 +177,22 @@ float FaceDetector::IoU(const cv::Rect2f& a, const cv::Rect2f& b)
     return inter_area / union_area;
 }
 
-bool FaceDetector::DecodeFaceBox(uint face_id, cv::Rect2f& faces_output) const
+bool FaceDetector::DecodeFaceRoi(uint face_id, FaceRoi& output, cv::Rect2f& decoded_box) const
 {
     constexpr float x_scale = 128.0f;
     constexpr float y_scale = 128.0f;
     constexpr float w_scale = 128.0f;
     constexpr float h_scale = 128.0f;
-
     constexpr int kValuesPerBox = 16;
 
-    if (face_id >= canvas_anchors.size())
+    if (face_id >= canvas_anchors.size() || face_id >= raw_model_result.scores.size())
     {
         return false;
     }
 
     const size_t box_base = static_cast<size_t>(face_id) * kValuesPerBox;
 
-    if (box_base + 15 >= raw_model_result.boxes.size())
-    {
-        return false;
-    }
-
-    if (face_id >= raw_model_result.scores.size())
+    if (box_base + kValuesPerBox - 1 >= raw_model_result.boxes.size())
     {
         return false;
     }
@@ -178,58 +200,88 @@ bool FaceDetector::DecodeFaceBox(uint face_id, cv::Rect2f& faces_output) const
     const auto& raw_box = raw_model_result.boxes;
     const auto& anchor = canvas_anchors[face_id];
 
-    const float raw_score = raw_model_result.scores[face_id];
-    const float score = 1.0f / (1.0f + std::exp(-raw_score));
-
-    // 1. Decode bbox у normalized model coordinates [0..1]
-    const float x_center = raw_box[box_base + 0] / x_scale * anchor.w + anchor.x_center;
-
+    const float x_center = raw_box[box_base] / x_scale * anchor.w + anchor.x_center;
     const float y_center = raw_box[box_base + 1] / y_scale * anchor.h + anchor.y_center;
+    const float width = raw_box[box_base + 2] / w_scale * anchor.w;
+    const float height = raw_box[box_base + 3] / h_scale * anchor.h;
 
-    const float w = raw_box[box_base + 2] / w_scale * anchor.w;
+    const cv::Point2f p0 = ModelToOriginal(x_center - width * 0.5f, y_center - height * 0.5f);
 
-    const float h = raw_box[box_base + 3] / h_scale * anchor.h;
+    const cv::Point2f p1 = ModelToOriginal(x_center + width * 0.5f, y_center + height * 0.5f);
 
-    const float x_min = x_center - w * 0.5f;
-    const float y_min = y_center - h * 0.5f;
-    const float x_max = x_center + w * 0.5f;
-    const float y_max = y_center + h * 0.5f;
+    decoded_box = {p0.x, p0.y, p1.x - p0.x, p1.y - p0.y};
 
-    auto modelToOriginal = [this](float x_norm, float y_norm) -> cv::Point2f
+    if (decoded_box.width <= 0.0f || decoded_box.height <= 0.0f)
     {
-        const float model_x = x_norm * static_cast<float>(transform.model_input_size.width);
+        return false;
+    }
 
-        const float model_y = y_norm * static_cast<float>(transform.model_input_size.height);
+    const float right_eye_x = raw_box[box_base + 4] / x_scale * anchor.w + anchor.x_center;
+    const float right_eye_y = raw_box[box_base + 5] / y_scale * anchor.h + anchor.y_center;
+    const float left_eye_x = raw_box[box_base + 6] / x_scale * anchor.w + anchor.x_center;
+    const float left_eye_y = raw_box[box_base + 7] / y_scale * anchor.h + anchor.y_center;
 
-        const float original_x = (model_x - transform.pad_x) / transform.scale;
+    const cv::Point2f right_eye = ModelToOriginal(right_eye_x, right_eye_y);
+    const cv::Point2f left_eye = ModelToOriginal(left_eye_x, left_eye_y);
 
-        const float original_y = (model_y - transform.pad_y) / transform.scale;
+    const cv::Point2f eye_direction = left_eye - right_eye;
 
-        return {original_x, original_y};
+    const float rotation = std::atan2(eye_direction.y, eye_direction.x) * 180.0f / static_cast<float>(CV_PI);
+
+    const float side = std::max(decoded_box.width, decoded_box.height) * ROI_SCALE;
+
+    output.center = {decoded_box.x + decoded_box.width * 0.5f, decoded_box.y + decoded_box.height * 0.5f};
+    output.size = {side, side};
+    output.rotation = rotation;
+
+    return UpdateRoiTransforms(output);
+}
+
+cv::Point2f FaceDetector::ModelToOriginal(float x_norm, float y_norm) const
+{
+    const float model_x = x_norm * static_cast<float>(transform.model_input_size.width);
+    const float model_y = y_norm * static_cast<float>(transform.model_input_size.height);
+
+    return {(model_x - transform.pad_x) / transform.scale, (model_y - transform.pad_y) / transform.scale};
+}
+
+bool FaceDetector::UpdateRoiTransforms(FaceRoi& roi)
+{
+    if (roi.size.width <= 0.0f || roi.size.height <= 0.0f)
+    {
+        return false;
+    }
+
+    constexpr float local_width = static_cast<float>(face_processor::MODEL_INPUT_SIZE);
+    constexpr float local_height = static_cast<float>(face_processor::MODEL_INPUT_SIZE);
+
+    const float radians = roi.rotation * static_cast<float>(CV_PI) / 180.0f;
+
+    const cv::Point2f x_axis {std::cos(radians), std::sin(radians)};
+
+    const cv::Point2f y_axis {-std::sin(radians), std::cos(radians)};
+
+    const cv::Point2f half_x = x_axis * (roi.size.width * 0.5f);
+    const cv::Point2f half_y = y_axis * (roi.size.height * 0.5f);
+
+    const std::array<cv::Point2f, 3> frame_points {
+        roi.center - half_x - half_y, roi.center + half_x - half_y, roi.center - half_x + half_y
     };
 
-    const cv::Point2f p0 = modelToOriginal(x_min, y_min);
-    const cv::Point2f p1 = modelToOriginal(x_max, y_max);
+    const std::array<cv::Point2f, 3> local_points {
+        cv::Point2f {0.0f,        0.0f        },
+         cv::Point2f {local_width, 0.0f        },
+         cv::Point2f {0.0f,        local_height}
+    };
 
-    cv::Rect2f box(p0.x, p0.y, p1.x - p0.x, p1.y - p0.y);
+    const cv::Mat frame_to_local = cv::getAffineTransform(frame_points.data(), local_points.data());
 
-    const cv::Rect2f image_rect(
-        0.0f, 0.0f, static_cast<float>(transform.original_frame_size.width), static_cast<float>(transform.original_frame_size.height)
-    );
+    cv::Mat local_to_frame;
+    cv::invertAffineTransform(frame_to_local, local_to_frame);
 
-    box = box & image_rect;
+    roi.frameToLocal = ToMatx23f(frame_to_local);
+    roi.localToFrame = ToMatx23f(local_to_frame);
 
-    if (box.width <= 0.0f || box.height <= 0.0f)
-    {
-        return false;
-    }
-
-    if (IoU(box, faces_output) >= 0.9f)
-    {
-        return false;
-    }
-
-    faces_output = box;
     return true;
 }
 
@@ -246,12 +298,20 @@ float FaceDetector::CalculateScale(float min_scale, float max_scale, int stride_
 cv::Mat FaceDetector::ResizeMat(const cv::Mat& input) const
 {
     cv::Mat ret = cv::Mat(transform.model_input_size, CV_8UC3, cv::Scalar(0, 0, 0));
-    auto input_size = input.size();
-    cv::Size2f scaled = {input_size.width * transform.scale, input_size.height * transform.scale};
+
+    const cv::Size input_size = input.size();
+
+    const cv::Size2f scaled {input_size.width * transform.scale, input_size.height * transform.scale};
+
     cv::Mat resized_buffer;
     cv::resize(input, resized_buffer, scaled);
 
-    resized_buffer.copyTo(ret(cv::Rect(transform.pad_x, transform.pad_y, scaled.width, scaled.height)));
+    resized_buffer.copyTo(ret(cv::Rect(
+        static_cast<int>(transform.pad_x),
+        static_cast<int>(transform.pad_y),
+        static_cast<int>(scaled.width),
+        static_cast<int>(scaled.height)
+    )));
 
     return ret;
 }
@@ -269,7 +329,7 @@ void FaceDetector::PrepareAnchors()
     constexpr float anchor_offset_y = 0.5f;
 
     constexpr float interpolated_scale_aspect_ratio = 1.0f;
-    constexpr bool fixed_anchor_size = true;
+
     canvas_anchors.clear();
     canvas_anchors.reserve(face_detector::ANCHORS_COUNT);
 
@@ -314,9 +374,9 @@ void FaceDetector::PrepareAnchors()
 
         const int stride = strides[layer_id];
 
-        const int feature_map_height = static_cast<int>(std::ceil(1.0f * INPUT_HEIGHT / stride));
+        const int feature_map_height = static_cast<int>(std::ceil(static_cast<float>(INPUT_HEIGHT) / stride));
 
-        const int feature_map_width = static_cast<int>(std::ceil(1.0f * INPUT_WIDTH / stride));
+        const int feature_map_width = static_cast<int>(std::ceil(static_cast<float>(INPUT_WIDTH) / stride));
 
         for (int y = 0; y < feature_map_height; ++y)
         {

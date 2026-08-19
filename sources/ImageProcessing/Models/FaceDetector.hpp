@@ -4,15 +4,10 @@
 #include <types.hpp>
 
 #include <Core/Window.hpp>
-#include <Filtering/OneEuro.hpp>
 #include <opencv2/core/mat.hpp>
 
 #include <array>
-#include <chrono>
-#include <cmath>
 #include <memory>
-#include <optional>
-#include <string>
 #include <vector>
 
 #include "ModelWrapper.hpp"
@@ -32,7 +27,6 @@ namespace image
 
         struct ModelRawResult
         {
-            // 8 points in 2D space: bbox + 6 keypoints.
             std::array<float, face_detector::ANCHORS_COUNT * 16> boxes {};
             std::array<float, face_detector::ANCHORS_COUNT> scores {};
         };
@@ -43,13 +37,17 @@ namespace image
 
         bool InitModel(litert::Environment* env, const cv::Size2f& origin_frame_size);
 
-        cv::Rect2f FindFace(cv::Mat& frame);
+        FaceRoi FindFace(cv::Mat& frame);
 
-        inline static float IoU(const cv::Rect2f& a, const cv::Rect2f& b);
-
-        inline bool DecodeFaceBox(uint anchor_id, cv::Rect2f& faces_output) const;
+        static float IoU(const cv::Rect2f& a, const cv::Rect2f& b);
 
     private:
+        bool DecodeFaceRoi(uint face_id, FaceRoi& output, cv::Rect2f& decoded_box) const;
+
+        cv::Point2f ModelToOriginal(float x_norm, float y_norm) const;
+
+        static bool UpdateRoiTransforms(FaceRoi& roi);
+
         void PrepareAnchors();
 
         static float CalculateScale(float min_scale, float max_scale, int stride_index, int num_strides);

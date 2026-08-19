@@ -88,19 +88,18 @@ void Window::Draw(image::FaceAggregator* processor)
     if (show_roi_rect)
     {
         auto& face = processor->face_roi;
-        ImVec2 p0 = {face.x * 2, face.y * 2};
-        ImVec2 p1 = {(p0.x + face.width * 2), (p0.y + face.height * 2)};
-
+        ImVec2 p0 = {(face.center.x - face.size.width / 2) * 2, (face.center.y - face.size.height / 2) * 2};
+        ImVec2 p1 = {(p0.x + face.size.width * 2), (p0.y + face.size.height * 2)};
         dl->AddRect(p0, p1, IM_COL32(255, 0, 0, 255));
     }
-    if (!processor->face_vertex.empty())
+    if (!processor->face_vertex.empty() && !show_roi_rect)
     {
         for (size_t i = 0; i < face_processor::VERTEX_COUNT; ++i)
         {
             const auto& vert_data = face_mapping::GetVertexData(i);
             auto& p = processor->face_model.GetFacePoints()[i];
 
-             if (vert_data->enabled)
+            if (vert_data->enabled)
             {
                 dl->AddCircleFilled({p.x * 2, p.y * 2}, 2, vert_data->color);
             }
@@ -112,7 +111,7 @@ void Window::Draw(image::FaceAggregator* processor)
     ImGui::Begin("Tools");
 
     ImGui::Checkbox("Show blendshapes", &show_blendshapes);
-    ImGui::Checkbox("Enable filtering", &processor->face_model.filter);
+    // ImGui::Checkbox("Enable filtering", &processor->face_model.);
     ImGui::Checkbox("Enable bbox", &show_roi_rect);
 
     ImGui::Text("Confidence: %d", processor->face_processor->GetModelConfidence());

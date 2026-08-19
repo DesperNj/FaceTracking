@@ -46,7 +46,11 @@ namespace image
     private:
         bool IsRoiValid();
 
-        void UpdateFaceRoi(const cv::Rect2f& face_region, float dt);
+        void UpdateFaceRoi(const FaceRoi& face_region, float dt);
+
+        static cv::Point2f TransformPoint(const cv::Point2f& point, const cv::Matx23f& transform);
+
+        static bool HasValidRoi(const FaceRoi& roi);
 
     private:
         std::unique_ptr<FaceDetector> face_detector;
@@ -61,7 +65,7 @@ namespace image
 
         std::unique_ptr<litert::Environment> local_env;
 
-        cv::Rect2f face_roi;
+        FaceRoi face_roi;
 
         face_processor::VertexArray face_vertex {};
 
@@ -71,5 +75,4 @@ namespace image
 
         face::FaceModel face_model;
     };
-
 }
